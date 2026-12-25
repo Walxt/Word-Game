@@ -32,12 +32,14 @@ impl Drop for TerminalGuard {
 fn main() -> io::Result<()> {
     let (seed, length) = settings()?;
     let (rows, cols) = terminal_size()?;
+    let dict = load_dictionary();
     let guard = TerminalGuard::new()?;
-    let string = stringgen(seed, length);
+    let mut string = stringgen(seed, length);
 
     prepare_terminal()?;
-    movement(&string, rows, cols)?;
+    let score = game(&mut string, rows, cols, &dict)?;
     drop(guard);
+    println!("Score: {score}");
     Ok(())
 }
 
@@ -74,14 +76,20 @@ fn prepare_terminal() -> io::Result<()> {
     Ok(())
 }
 
-fn movement(string: &str, mut rows: usize, mut cols: usize) -> io::Result<()> {
+fn game(
+    string: &mut String,
+    mut rows: usize,
+    mut cols: usize,
+    dict: &Dictionary,
+) -> io::Result<usize> {
     let mut pos = 0;
     let mut top = 0;
-    let string_length = string.len();
+    let mut string_length = string.len();
     let mut buffer_1 = [0u8];
     let mut buffer_2 = [0u8; 2];
     let mut selections: Vec<(usize, usize)> = Vec::new();
     let mut pending: Option<usize> = None;
+    let mut score = 0;
 
     draw(string, top, rows, cols, &selections, pending)?;
     loop {
@@ -114,9 +122,10 @@ fn movement(string: &str, mut rows: usize, mut cols: usize) -> io::Result<()> {
                             pos -= cols;
                         }
                     }
+
                     // Down
-                    [91, 66] if (pos / cols < (string_length - 1) / cols) => {
-                        pos = (pos + cols).min(string_length - 1)
+                    [91, 66] if (pos / cols < (string_length.saturating_sub(1)) / cols) => {
+                        pos = (pos + cols).min(string_length.saturating_sub(1))
                     }
 
                     _ => (),
@@ -143,6 +152,27 @@ fn movement(string: &str, mut rows: usize, mut cols: usize) -> io::Result<()> {
                 selections.clear();
                 redraw = true;
             }
+            [b'c'] if !selections.is_empty() => {
+                let mut word = String::new();
+                for &(s, e) in selections.iter() {
+                    word.push_str(&string[s..=e]);
+                }
+                if dict.check_word(&word) {
+                    score += scoring(&selections, &word);
+                    for &(s, e) in selections.iter().rev() {
+                        string.drain(s..=e);
+                    }
+
+                    string_length = string.len();
+                    selections.clear();
+                    pending = None;
+                    pos = pos.min(string.len().saturating_sub(1));
+                    redraw = true;
+                } else {
+                    print!("\x07");
+                    io::stdout().flush()?;
+                }
+            }
             _ => (),
         }
         let row = pos / cols;
@@ -156,7 +186,7 @@ fn movement(string: &str, mut rows: usize, mut cols: usize) -> io::Result<()> {
             draw(string, top, rows, cols, &selections, pending)?;
         }
     }
-    Ok(())
+    Ok(score)
 }
 
 fn xorshift64(mut seed: u64) -> u64 {
@@ -267,6 +297,7 @@ fn settings() -> io::Result<(u64, usize)> {
     let length = ask("Length (Enter = 2500): ")?.map_or(2500, |n| (n as usize).clamp(1, 100_000));
     Ok((seed, length))
 }
+
 fn place_cursor(pos: usize, cols: usize, top: usize) -> io::Result<()> {
     print!("\x1b[{};{}H", ((pos / cols) - top) + 1, (pos % cols) + 1);
     io::stdout().flush()?;
@@ -280,6 +311,7 @@ fn time_seed() -> u64 {
         .as_nanos() as u64
         | 1
 }
+
 fn load_dictionary() -> Dictionary {
     let aff = include_str!("../dict/index.aff");
     let dic = include_str!("../dict/index.dic");
@@ -289,4 +321,12 @@ fn load_dictionary() -> Dictionary {
         .dict_str(dic)
         .build()
         .expect("dictionary failed to build")
+}
+
+fn scoring(sel: &[(usize, usize)], word: &str) -> usize {
+    let (Some(first), Some(last)) = (sel.first(), sel.last()) else {
+        return 0;
+    };
+    let span = last.1 - first.0 + 1;
+    word.len() * word.len() * 10 / span
 }
